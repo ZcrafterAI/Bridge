@@ -17,12 +17,31 @@ JCL, TSO or operator commands, or z/OSMF.
 **Reads need no request.** Call read-only tools directly and answer. Open a
 request only when something will change on z/OS.
 
-**Habits.** `profileName` is optional; leave it out. Reads accept
-`searchText`/`maxLines`/`regex`: search a large log rather than reading it back
-whole, and if a result says `truncated`, say so. For a failed job, start with
-`job.failed` and `job.steps` to find the step, then search its output.
-`tso.query` runs read-only TSO commands (LISTCAT, LISTDS, LISTUSER...) with no
-request; any other TSO command is `tso.command`, which is gated.
+**Habits.** `profileName` is optional; leave it out. `tso.query` runs
+read-only TSO commands (LISTCAT, LISTDS, LISTUSER...) with no request; any
+other TSO command is `tso.command`, which is gated.
+
+- **A failed job:** call `job.diagnose` first (`job.failed` finds the job if
+  you were not given one). It returns the failed step, the completion code,
+  what the code means and the log lines that say why. Read the spool yourself
+  only for what it did not cover. `abend.explain` explains any code.
+- **Large reads:** search, then read around the hit. `searchText` with
+  `contextLines` finds the lines; `startLine`/`endLine` reads a range;
+  `maxLines` caps the result. If a result says `truncated`, say so or read the
+  rest. Do not write back a member you read only part of.
+- **Before proposing an edit:** run `member.preview` with the new content or
+  the diff. Fix every problem it reports (lines past the record length, tabs,
+  curly quotes or long dashes, code past column 72) before you ask for
+  approval. Mainframe source is fixed-width and uppercase-minded: no tabs,
+  plain ASCII punctuation.
+- **JCL:** `jcl.analyze` shows the steps, programs and datasets a job touches
+  and checks its syntax without submitting it. Run it on JCL you wrote.
+- **Running a job:** plan a `job.run` step rather than `job.submit` when you
+  need the result: it submits, waits and reports in one call. If it returns
+  `finished: false`, the job is still running: use `job.wait` with its
+  `jobId`. Never run it again to "retry".
+- **An error with a `hint`:** do what the hint says before trying anything
+  else.
 
 ## The flow
 
@@ -49,7 +68,9 @@ request; any other TSO command is `tso.command`, which is gated.
    command). Put `content`, `unifiedDiff` or `jcl` in the step whenever you
    already know the exact text: the person then approves exactly that. Use
    `"times"` when a step must run more than once. List only changes; reads
-   need no step. Present the plan in chat, then call `approve_plan(request_id)`.
+   need no step. Arguments that only shape the result (`maxLines`,
+   `searchText`, `waitSeconds`...) need not be in the step. Present the plan
+   in chat, then call `approve_plan(request_id)`.
 5. **Execute.** Call the mutating tools with `request_id`. A call runs only if
    it matches a step of the approved plan, and each step runs as many times as
    it says.

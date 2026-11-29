@@ -27,6 +27,17 @@ _WRITE_TARGET_KEYS = ("dataset", "newDataset", "targetDataset")
 # A call never has to repeat these in a step.
 _IGNORED_KEYS = frozenset({"profileName", "request_id"})
 
+# Arguments that shape what a call returns or how long it waits, not what it changes. A call
+# may carry them whether or not its step does.
+_FREE_KEYS = frozenset({
+    "searchText", "maxLines", "caseSensitive", "regex", "contextLines", "startLine", "endLine",
+    "waitSeconds", "maxRc",
+})
+
+# Tools that run JCL. What they run is always fixed by the step: the jcl itself, or the
+# dataset it is in.
+_SUBMIT_TOOLS = frozenset({"job.submit", "job.run"})
+
 MAX_STEPS = 50
 MAX_TIMES = 20
 
@@ -135,11 +146,11 @@ def validate_steps(
                 f"Step {index}: {tool} must name {', '.join(missing)} so the person can see "
                 "what will change."
             )
-        if tool == "job.submit" and not (
+        if tool in _SUBMIT_TOOLS and not (
             str(args.get("jcl") or "").strip() or str(args.get("dataset") or "").strip()
         ):
             raise PlanStepError(
-                f"Step {index}: job.submit must give the jcl to run or the dataset it is in."
+                f"Step {index}: {tool} must give the jcl to run or the dataset it is in."
             )
         hit = protected_target(protected or [], args)
         if hit:
@@ -160,15 +171,18 @@ def step_matches(step: dict[str, Any], tool: str, call_args: dict[str, Any]) -> 
     """True when a call is the change this step describes, and nothing more."""
     if step["tool"] != tool:
         return False
-    step_args = step.get("args") or {}
-    call = {k: v for k, v in call_args.items() if k not in _IGNORED_KEYS and v is not None}
+    step_args = {k: v for k, v in (step.get("args") or {}).items() if k not in _FREE_KEYS}
+    call = {
+        k: v for k, v in call_args.items()
+        if k not in _IGNORED_KEYS and k not in _FREE_KEYS and v is not None
+    }
     for key, value in step_args.items():
         if _norm(key, call.get(key)) != _norm(key, value):
             return False
     for key in call:
         if key in step_args:
             continue
-        if key in CONTENT_KEYS and tool != "job.submit":
+        if key in CONTENT_KEYS and tool not in _SUBMIT_TOOLS:
             continue  # the step left the exact text open, and its approval said so
         if call[key] is False or call[key] == "":
             continue  # an explicit default changes nothing
@@ -230,12 +244,12 @@ def describe_step(step: dict[str, Any], index: int) -> str:
         if key in args:
             size = len(args[key]) if isinstance(args[key], str) else len(json.dumps(args[key]))
             notes.append(f"{key}: fixed by this plan ({size} characters)")
-    if step["tool"] == "job.submit" and "jcl" not in args:
+    if step["tool"] in _SUBMIT_TOOLS and "jcl" not in args:
         notes.append("runs the JCL in that dataset as it stands when the job is submitted")
     elif step["tool"] in _CONTENT_TOOLS and not any(k in args for k in CONTENT_KEYS):
         notes.append("the exact content is NOT fixed by this plan")
     extras = {k: v for k, v in args.items()
-              if k not in CONTENT_KEYS and k not in _SHOWN_IN_TARGET}
+              if k not in CONTENT_KEYS and k not in _SHOWN_IN_TARGET and k not in _FREE_KEYS}
     for key, value in sorted(extras.items()):
         notes.append(f"{key}: {value}")
     return line + "".join(f"\n     {note}" for note in notes)

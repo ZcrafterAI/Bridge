@@ -55,3 +55,5 @@ READ_ONLY = _flag("MAINFRAME_WORKFLOW_READ_ONLY")
 PROTECTED_DATASETS = _list("MAINFRAME_WORKFLOW_PROTECTED_DATASETS")
 # Account number for the TSO address space on z/OSMF without the one-request TSO interface.
 TSO_ACCOUNT = os.environ.get("MAINFRAME_WORKFLOW_TSO_ACCOUNT", "").strip()
+# Job output longer than this is cut, and says so, unless the call sets maxLines. 0: no cap.
+MAX_OUTPUT_LINES = int(os.environ.get("MAINFRAME_WORKFLOW_MAX_OUTPUT_LINES", "2000"))

@@ -120,13 +120,6 @@ async def test_http_timeout_fails_fast():
 
 
 @pytest.mark.anyio
-async def test_apiml_catalog_tools_are_unimplemented():
-    client = make_client()
-    with pytest.raises(NotImplementedError, match="REST"):
-        await client.list_apiml_services(PROFILE)
-
-
-@pytest.mark.anyio
 async def test_client_does_not_spawn_zowe(monkeypatch):
     spawned = []
 

@@ -9,12 +9,19 @@ from urllib.parse import quote
 import requests as _http
 
 from .._toolbox import apply_unified_diff
+from . import diagnosis as _diagnosis
+from . import jcl as _jcl
+from . import preflight as _preflight
 from . import tso as _tso
 from zowe.zos_files_for_zowe_sdk import Files
 from zowe.zos_jobs_for_zowe_sdk import Jobs
 from zowe.zosmf_for_zowe_sdk import Zosmf
 
-_API_ML_UNSUPPORTED = "API ML service discovery is not available through the REST provider yet."
+# How long job.run waits for a job by default, and the most it will wait.
+_RUN_WAIT_SECONDS = 60
+_RUN_WAIT_LIMIT = 300
+# How many matches member.search returns when the caller sets no limit.
+_SEARCH_LIMIT = 200
 
 
 class ZoweSdkMainframeClient:
@@ -29,6 +36,7 @@ class ZoweSdkMainframeClient:
         zosmf: Any | None = None,
         base_path: str = "",
         tso_account: str = "",
+        max_output_lines: int = 0,
     ) -> None:
         if not profile_name:
             raise ValueError("Zowe CLI profile name is required.")
@@ -43,6 +51,9 @@ class ZoweSdkMainframeClient:
         self._auth = (_string(connection.get("user")), _string(connection.get("password")))
         self._verify = bool(connection.get("ssl_verification", True))
         self._tso_account = tso_account or "ACCT"
+        # Job output is the one read that is routinely tens of thousands of lines, so it is
+        # capped unless the caller asks for more. 0 means no cap.
+        self._max_output_lines = max(int(max_output_lines or 0), 0)
         sdk_connection = {key: value for key, value in connection.items() if key != "protocol"}
         self._files = files if files is not None else Files(sdk_connection)
         self._jobs = jobs if jobs is not None else Jobs(sdk_connection)
@@ -196,8 +207,7 @@ class ZoweSdkMainframeClient:
         return payload
 
     async def list_profiles(self, input: dict[str, Any]) -> dict[str, Any]:
-        """The profile this server is bound to. Every other tool requires
-        profileName, and without this an agent has no way to discover it."""
+        """The profile this server is bound to."""
         return {"profiles": [self.profile_name], "default": self.profile_name}
 
     async def verify_connection(self, input: dict[str, Any]) -> dict[str, Any]:
@@ -211,18 +221,6 @@ class ZoweSdkMainframeClient:
             **_normalize_zosmf_info(info),
         }
 
-    async def list_apiml_services(self, input: dict[str, Any]) -> dict[str, Any]:
-        self._assert_profile(input)
-        raise NotImplementedError(_API_ML_UNSUPPORTED)
-
-    async def get_apiml_service(self, input: dict[str, Any]) -> dict[str, Any]:
-        self._assert_profile(input)
-        raise NotImplementedError(_API_ML_UNSUPPORTED)
-
-    async def get_apiml_api_doc(self, input: dict[str, Any]) -> dict[str, Any]:
-        self._assert_profile(input)
-        raise NotImplementedError(_API_ML_UNSUPPORTED)
-
     async def list_datasets(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
         payload = await self._run(self._files.list_dsn, _string(input["pattern"]))
@@ -231,17 +229,20 @@ class ZoweSdkMainframeClient:
 
     async def get_dataset_info(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
-        payload = await self._run(self._files.list_dsn, _string(input["dataset"]))
-        items = _items(payload)
-        match = None
-        wanted = _string(input["dataset"]).upper()
-        for item in items:
-            if isinstance(item, dict) and _string(_pick(item, "dsname", "name")).upper() == wanted:
-                match = item
-                break
-        if match is None and items:
-            match = items[0] if isinstance(items[0], dict) else {}
-        return {"dataSet": _normalize_dataset(match or {})}
+        wanted = _string(input["dataset"]).strip().strip("'").upper()
+        # Without this header z/OSMF answers with the name alone.
+        payload = await self._run(
+            self._files_request, "GET", "ds", params={"dslevel": wanted},
+            headers={"X-IBM-Attributes": "base"},
+        )
+        match = next(
+            (item for item in _items(payload)
+             if isinstance(item, dict) and _string(_pick(item, "dsname", "name")).upper() == wanted),
+            None,
+        )
+        if match is None:
+            raise LookupError(f"Dataset {wanted} was not found in the catalog.")
+        return {"dataSet": _normalize_dataset(match)}
 
     async def read_dataset(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
@@ -380,21 +381,41 @@ class ZoweSdkMainframeClient:
     async def search_members(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
         dataset = _string(input["dataset"])
-        members = await self.list_members(input)
+        # limit caps the matches returned, not the members looked at
+        members = await self.list_members({**input, "limit": None})
         needle = _string(input["searchString"])
-        case_sensitive = bool(input.get("caseSensitive"))
-        regex = bool(input.get("regex"))
-        matcher = _make_matcher(needle, case_sensitive, regex)
+        matcher = _make_matcher(needle, bool(input.get("caseSensitive")), bool(input.get("regex")))
+        try:
+            limit = int(input.get("limit") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        limit = limit if limit > 0 else _SEARCH_LIMIT
         matches: list[dict[str, Any]] = []
+        searched = 0
+        truncated = False
         for member in members["members"]:
             name = _string(member.get("name"))
             if not name:
                 continue
-            content = await self.read_member({**input, "member": name})
+            content = await self.read_member({"dataset": dataset, "member": name})
+            searched += 1
             for index, line in enumerate(_split_lines(content["content"]), start=1):
                 if matcher(line):
+                    if len(matches) >= limit:
+                        truncated = True
+                        break
                     matches.append({"dataset": dataset, "member": name, "line": index, "text": line})
-        return {"matches": matches}
+            if truncated:
+                break
+        result: dict[str, Any] = {
+            "matches": matches, "membersSearched": searched, "membersTotal": len(members["members"]),
+        }
+        if truncated:
+            result["truncated"] = True
+            result["note"] = (
+                f"Stopped at {limit} matches. Narrow the search with pattern, or raise limit."
+            )
+        return result
 
     async def list_jobs(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
@@ -479,35 +500,43 @@ class ZoweSdkMainframeClient:
         payload = await self._run(self._jobs_request, "GET", f"{job_name}/{job_id}/files")
         return {"spoolFiles": [_normalize_spool_file(item) for item in _as_list(payload)]}
 
-    async def get_job_spool_content(self, input: dict[str, Any]) -> dict[str, Any]:
-        self._assert_profile(input)
-        job_name, job_id = await self._resolve_job(input)
-        spool_id = _string(input["spoolId"])
+    async def _spool_text(self, job_name: str, job_id: str, spool_id: Any) -> str:
+        spool_id = _string(spool_id)
         if spool_id.endswith(".0"):
             spool_id = str(int(float(spool_id)))
         payload = await self._run(self._jobs_request, "GET", f"{job_name}/{job_id}/files/{spool_id}/records")
-        return _excerpt(_content(payload), input)
+        return _content(payload)
+
+    async def get_job_spool_content(self, input: dict[str, Any]) -> dict[str, Any]:
+        self._assert_profile(input)
+        job_name, job_id = await self._resolve_job(input)
+        text = await self._spool_text(job_name, job_id, input["spoolId"])
+        return _excerpt(text, input, self._max_output_lines)
 
     async def get_job_output(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
-        spool = await self.list_job_spool_files(input)
-        contents = []
-        for spool_file in spool["spoolFiles"]:
-            if spool_file.get("id") is None:
-                continue
-            # read each file whole, then filter the joined output once, so a
-            # search spans the job rather than each spool file separately
-            content = await self.get_job_spool_content(
-                {**input, "spoolId": spool_file["id"], "searchText": None, "maxLines": None}
-            )
-            contents.append(content["content"])
-        return {**_excerpt("\n\n".join(contents), input), "spoolFiles": spool["spoolFiles"]}
-
-    # ---- jobs: steps, failures, hold, release, class ----
-
-    async def get_job_steps(self, input: dict[str, Any]) -> dict[str, Any]:
-        self._assert_profile(input)
         job_name, job_id = await self._resolve_job(input)
+        named = {**input, "jobName": job_name}
+        spool = await self.list_job_spool_files(named)
+        want_dd = _string(input.get("ddName")).strip().upper()
+        want_step = _string(input.get("stepName")).strip().upper()
+        files = [
+            f for f in spool["spoolFiles"]
+            if f.get("id") is not None
+            and (not want_dd or _string(f.get("ddName")).upper() == want_dd)
+            and (not want_step or _string(f.get("stepName")).upper() == want_step)
+        ]
+        # read each file whole, then filter the joined output once, so a
+        # search spans the job rather than each spool file separately
+        contents = [await self._spool_text(job_name, job_id, f["id"]) for f in files]
+        result = {**_excerpt("\n\n".join(contents), input, self._max_output_lines), "spoolFiles": spool["spoolFiles"]}
+        if (want_dd or want_step) and not files:
+            result["note"] = "No spool file matched ddName/stepName. spoolFiles lists what the job has."
+        return result
+
+    # ---- jobs: one call that says why a job failed, and one that runs a job to its end ----
+
+    async def _job_with_steps(self, job_name: str, job_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         payload = await self._run(
             self._jobs_request, "GET", f"{job_name}/{job_id}", params={"step-data": "Y"},
         )
@@ -523,7 +552,141 @@ class ZoweSdkMainframeClient:
             })
             for step in job.get("step-data") or [] if isinstance(step, dict)
         ]
-        return {**_normalize_job(job), "steps": steps}
+        return _normalize_job(job), steps
+
+    async def diagnose_job(self, input: dict[str, Any]) -> dict[str, Any]:
+        self._assert_profile(input)
+        job_name, job_id = await self._resolve_job(input)
+        job, steps = await self._job_with_steps(job_name, job_id)
+        max_rc = int(input.get("maxRc") if input.get("maxRc") is not None else 4)
+        spool: list[tuple[str, str]] = []
+        finished = _string(job.get("status")).upper() == "OUTPUT"
+        failed = _diagnosis.ended_badly(_string(job.get("returnCode")), max_rc) or any(
+            _diagnosis.ended_badly(_string(s.get("completion")), max_rc) for s in steps
+        )
+        if finished and failed:
+            # only a failed job's output is read: a clean job needs no evidence
+            listed = await self.list_job_spool_files({"jobId": job_id, "jobName": job_name})
+            for spool_file in listed["spoolFiles"]:
+                if spool_file.get("id") is None:
+                    continue
+                label = _string(spool_file.get("ddName"))
+                if spool_file.get("stepName"):
+                    label = f"{spool_file['stepName']}.{label}"
+                spool.append((label, await self._spool_text(job_name, job_id, spool_file["id"])))
+        return _diagnosis.diagnose(job, steps, spool, max_rc)
+
+    async def run_job(self, input: dict[str, Any]) -> dict[str, Any]:
+        """Submit, wait for the end, and say how it went: the five calls an agent makes after
+        every submit, as one."""
+        self._assert_profile(input)
+        submitted = await self.submit_job(input)
+        job_id, job_name = _string(submitted.get("jobId")), _string(submitted.get("jobName"))
+        if not job_id:
+            raise RuntimeError("z/OSMF accepted the JCL but did not say which job it became.")
+        try:
+            wait = float(input.get("waitSeconds") if input.get("waitSeconds") is not None else _RUN_WAIT_SECONDS)
+        except (TypeError, ValueError):
+            wait = _RUN_WAIT_SECONDS
+        wait = min(max(wait, 0.0), _RUN_WAIT_LIMIT)
+        named = {"jobId": job_id, "jobName": job_name}
+        deadline = time.monotonic() + wait
+        delay = 0.5
+        status: dict[str, Any] = {}
+        while True:
+            status = await self.get_job_status(named)
+            if _string(status.get("status")).upper() == "OUTPUT":
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {
+                    **submitted, **status, "finished": False,
+                    "summary": (
+                        f"{job_name} ({job_id}) was submitted and is still {status.get('status', 'running')} "
+                        f"after {int(wait)} seconds. It has NOT been submitted twice: do not run it again. "
+                        "Use job.wait with this jobId, then job.diagnose."
+                    ),
+                }
+            await asyncio.sleep(min(delay, left))
+            delay = min(delay * 1.5, 5.0)
+        return await self.diagnose_job({**named, "maxRc": input.get("maxRc")})
+
+    # ---- reading JCL, and looking at a change before it is made ----
+
+    async def analyze_jcl(self, input: dict[str, Any]) -> dict[str, Any]:
+        self._assert_profile(input)
+        text = input.get("jcl")
+        source = "inline"
+        if not (isinstance(text, str) and text.strip()):
+            dataset = _string(input.get("dataset")).strip()
+            if not dataset:
+                raise ValueError("Give the jcl to read, or the dataset (and member) it is in.")
+            target = _format_member(dataset, input["member"]) if input.get("member") else dataset
+            payload = await self._run(self._files.get_dsn_content, target)
+            text = _content(payload)
+            source = target.upper()
+        return {"source": source, **_jcl.analyze(text)}
+
+    async def preview_member(self, input: dict[str, Any]) -> dict[str, Any]:
+        self._assert_profile(input)
+        dataset = _string(input["dataset"]).strip().strip("'").upper()
+        member = _string(input.get("member")).strip().upper()
+        target = _format_member(dataset, member) if member else dataset
+        has_content = isinstance(input.get("content"), str)
+        has_diff = isinstance(input.get("unifiedDiff"), str) and input["unifiedDiff"].strip() != ""
+        if has_content == has_diff:
+            raise ValueError("Give either content (the whole new text) or unifiedDiff, not both.")
+
+        attributes = (await self.get_dataset_info({"dataset": dataset}))["dataSet"]
+        if member:
+            names = [_string(m.get("name")).upper() for m in (await self.list_members({"dataset": dataset}))["members"]]
+            exists = member in names
+        else:
+            exists = True
+        current = None
+        if exists:
+            current = _content(await self._run(self._files.get_dsn_content, target))
+
+        try:
+            record_length = int(attributes.get("recordLength") or 0)
+        except (TypeError, ValueError):
+            record_length = 0
+        record_format = _string(attributes.get("recordFormat"))
+
+        if has_diff:
+            if current is None:
+                return {"target": target, "exists": False, "applies": False, "ok": False,
+                        "problems": [{"problem": f"{target} does not exist, so there is nothing to patch. "
+                                                 "Use member.write with the whole text.", "severity": "error"}]}
+            try:
+                proposed = apply_unified_diff(current, input["unifiedDiff"])
+            except ValueError as exc:
+                return {"target": target, "exists": True, "applies": False, "ok": False,
+                        "linesBefore": len(current.splitlines()),
+                        "problems": [{"problem": f"The diff does not apply: {exc}", "severity": "error",
+                                      "detail": "Read the member again and build the diff against its text as it is now."}]}
+        else:
+            proposed = input["content"]
+
+        try:
+            max_lines = int(input.get("maxLines") or 0)
+        except (TypeError, ValueError):
+            max_lines = 0
+        result = _preflight.preview(
+            current, proposed, name=target, record_length=record_length,
+            record_format=record_format, max_diff_lines=max_lines,
+        )
+        if has_diff:
+            result["applies"] = True
+        return result
+
+    # ---- jobs: steps, failures, hold, release, class ----
+
+    async def get_job_steps(self, input: dict[str, Any]) -> dict[str, Any]:
+        self._assert_profile(input)
+        job_name, job_id = await self._resolve_job(input)
+        job, steps = await self._job_with_steps(job_name, job_id)
+        return {**job, "steps": steps}
 
     async def list_failed_jobs(self, input: dict[str, Any]) -> dict[str, Any]:
         self._assert_profile(input)
@@ -534,7 +697,7 @@ class ZoweSdkMainframeClient:
             self._jobs_request, "GET", "", params={"owner": owner, "prefix": prefix, "max-jobs": 200},
         )
         listed = [_normalize_job(item) for item in _as_list(payload)]
-        failed = [job for job in listed if _job_ended_badly(_string(job.get("returnCode")), max_rc)]
+        failed = [job for job in listed if _diagnosis.ended_badly(_string(job.get("returnCode")), max_rc)]
         return {
             "owner": owner,
             "prefix": prefix,
@@ -817,16 +980,6 @@ def _uss_suffix(path: str) -> str:
     return "fs" + quote(path, safe="/")
 
 
-def _job_ended_badly(return_code: str, max_rc: int) -> bool:
-    upper = return_code.strip().upper()
-    if not upper:
-        return False
-    if re.search(r"ABEND|JCL ERROR|CANCEL|FAIL|SEC ERROR|SEC VIOL|SYS FAIL|CONV ERROR", upper):
-        return True
-    match = re.fullmatch(r"CC\s+(\d+)", upper)
-    return bool(match) and int(match.group(1)) > max_rc
-
-
 def _tso_response_lines(payload: Any) -> tuple[list[str], bool]:
     """(output lines, whether TSO is back at its prompt) from a z/OSMF TSO response."""
     lines: list[str] = []
@@ -1046,39 +1199,81 @@ def _make_matcher(needle: str, case_sensitive: bool, regex: bool):
     return lambda line: lowered in line.lower()
 
 
-def _excerpt(content: str, input: dict[str, Any]) -> dict[str, Any]:
+def _whole(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _excerpt(content: str, input: dict[str, Any], default_max: int = 0) -> dict[str, Any]:
     """Return only the part of `content` the caller asked for.
 
     Reading a large member or spool file whole is the most expensive thing an
     agent can do here: a 40,000-line job log costs far more to put in a model's
-    context than it does to fetch. `searchText` returns just the matching lines
-    (with their line numbers), `maxLines` caps the result, and the response says
-    what was left out so the caller never mistakes an excerpt for the whole
-    file. With neither set, behaviour is unchanged.
+    context than it does to fetch. So a read can be narrowed three ways:
+
+      startLine / endLine   that range of lines, as they are, for reading on from a search hit
+      searchText            only the matching lines, numbered; contextLines adds the lines
+                            around each match, as grep -C does ("12: " a match, "11- " context)
+      maxLines              a cap on what comes back
+
+    The response says what was left out, so the caller never mistakes an excerpt for the whole
+    file. `default_max` is a cap applied when the caller set none (job output). With nothing
+    set and nothing capped, the content comes back unchanged.
     """
     needle = _string(input.get("searchText")).strip()
-    raw_max = input.get("maxLines")
-    if not needle and raw_max in (None, ""):
+    start, end = _whole(input.get("startLine")), _whole(input.get("endLine"))
+    context = max(_whole(input.get("contextLines")), 0)
+    limit = _whole(input.get("maxLines"))
+    capped_by_default = limit <= 0 and default_max > 0
+    if capped_by_default:
+        limit = default_max
+    ranged = start > 0 or end > 0
+
+    if not needle and not ranged and limit <= 0:
         return {"content": content}
 
     lines = _split_lines(content)
     total = len(lines)
+    if not needle and not ranged and total <= limit:
+        return {"content": content}  # nothing to leave out
+
     result: dict[str, Any] = {"totalLines": total}
+    first = 1
+    if ranged:
+        first = max(start, 1)
+        last = min(end, total) if end > 0 else total
+        lines = lines[first - 1:last] if last >= first else []
+        result["startLine"] = first
+        result["endLine"] = first + len(lines) - 1 if lines else first - 1
 
     if needle:
         matcher = _make_matcher(needle, bool(input.get("caseSensitive")), bool(input.get("regex")))
-        matched = [(i, line) for i, line in enumerate(lines, start=1) if matcher(line)]
-        result["matchCount"] = len(matched)
-        lines = [f"{i}: {line}" for i, line in matched]
+        hits = [i for i, line in enumerate(lines) if matcher(line)]
+        result["matchCount"] = len(hits)
+        if context:
+            hit_set = set(hits)
+            shown: list[str] = []
+            previous = -2
+            for i in sorted({j for h in hits for j in range(max(h - context, 0), min(h + context, len(lines) - 1) + 1)}):
+                if previous >= 0 and i > previous + 1:
+                    shown.append("--")
+                shown.append(f"{i + first}{':' if i in hit_set else '-'} {lines[i]}")
+                previous = i
+            lines = shown
+        else:
+            lines = [f"{i + first}: {lines[i]}" for i in hits]
 
-    try:
-        limit = int(raw_max)
-    except (TypeError, ValueError):
-        limit = 0
     if limit > 0 and len(lines) > limit:
         result["truncated"] = True
         result["returnedLines"] = limit
         lines = lines[:limit]
+        if capped_by_default:
+            result["note"] = (
+                f"Showing the first {limit} lines. Use searchText to find lines, startLine and "
+                "endLine to read another part, or maxLines to raise the cap."
+            )
     else:
         result["returnedLines"] = len(lines)
 

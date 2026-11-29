@@ -68,6 +68,8 @@ def _job(name: str, job_id: str, retcode: str) -> dict[str, Any]:
         else f"02.00.02 {job_id}  IEF142I {name} CALC - STEP WAS EXECUTED - COND CODE 0000",
         f"02.00.02 {job_id}  $HASP395 {name} ENDED" + (" - ABEND=S0C7" if bad else " - RC=0000"),
     ]
+    if bad:
+        log.insert(2, f"02.00.02 {job_id}  IEF450I {name} CALC - ABEND=S0C7 U0000 REASON=00000000")
     return {
         "jobname": name, "jobid": job_id, "owner": USER, "status": "OUTPUT", "retcode": retcode,
         "class": "A", "type": "JOB",

@@ -1,6 +1,6 @@
 # Architecture
 
-This is the developer map for **Mainframe Workflow MCP**. Users should start at the [README](../README.md). Contributors should start at [CONTRIBUTING.md](../CONTRIBUTING.md), then this file.
+This is the developer map for **Zcrafter Bridge** (the Python package is `mainframe_workflow_mcp`). Users should start at the [README](../README.md). Contributors should start at [CONTRIBUTING.md](../CONTRIBUTING.md), then this file.
 
 ## Where to look first
 
@@ -12,6 +12,10 @@ This is the developer map for **Mainframe Workflow MCP**. Users should start at 
 | What a plan step is and how a call is matched to one | [`mainframe_workflow_mcp/plan_steps.py`](../mainframe_workflow_mcp/plan_steps.py) |
 | How zcrafter tools are wrapped | [`mainframe_workflow_mcp/proxy.py`](../mainframe_workflow_mcp/proxy.py) |
 | z/OSMF HTTP via the Zowe Python SDK | [`mainframe_workflow_mcp/clients/zowe_sdk.py`](../mainframe_workflow_mcp/clients/zowe_sdk.py) |
+| Why a job failed, and what a completion code means | [`mainframe_workflow_mcp/clients/diagnosis.py`](../mainframe_workflow_mcp/clients/diagnosis.py) |
+| Reading JCL into steps, datasets and problems | [`mainframe_workflow_mcp/clients/jcl.py`](../mainframe_workflow_mcp/clients/jcl.py) |
+| Checking an edit before it is written | [`mainframe_workflow_mcp/clients/preflight.py`](../mainframe_workflow_mcp/clients/preflight.py) |
+| The tool catalog, dispatch and error hints | [`mainframe_workflow_mcp/toolbox/`](../mainframe_workflow_mcp/toolbox/) |
 | SQLite request store + audit log | [`mainframe_workflow_mcp/db.py`](../mainframe_workflow_mcp/db.py) |
 | Idle abandon / archive | [`mainframe_workflow_mcp/lifecycle.py`](../mainframe_workflow_mcp/lifecycle.py) |
 | Where the sign-in comes from (environment, Zowe config and keychain) | [`mainframe_workflow_mcp/credentials.py`](../mainframe_workflow_mcp/credentials.py) |
@@ -27,7 +31,6 @@ assets/                   logo files used by the README and the registry listing
 server.json               the listing published to the official MCP Registry
 install.sh                the one-line installer
 tests/                    pytest suite for the workflow server
-scripts/                  optional live z/OSMF smoke script
 .claude/skills/           companion skill that teaches the agent the gate
 docs/architecture.md      this file
 ```
@@ -49,7 +52,9 @@ mainframe_workflow_mcp
           │  mutating  → require request_id with an approved plan,
           │              and a plan step this call matches
           ▼
-   zcrafter_mainframe (private library)
+   toolbox (catalog, dispatch, audit log, error hints)
+          ▼
+   clients (z/OSMF calls; diagnosis, JCL reading and edit checks, which run locally)
           ▼
    Zowe Python SDK → z/OSMF → your z/OS system
 ```
@@ -95,10 +100,25 @@ A mutating call runs only when `find_step` finds a step of the approved revision
 
 - every argument the step names must be equal in the call (dataset, member and job names case-insensitively, everything else exactly);
 - the call may not carry an argument the step did not name, except content the step left open (`content`, `unifiedDiff`, `attributes`), which the approval told the person was not fixed;
-- `job.submit` never has open content: a step that submits from a dataset cannot be used to send other JCL;
+- `job.submit` and `job.run` never have open content: a step that submits from a dataset cannot be used to send other JCL;
+- arguments that only shape the result or the wait (`searchText`, `maxLines`, `contextLines`, `startLine`, `endLine`, `regex`, `caseSensitive`, `waitSeconds`, `maxRc`) are not part of the match: a call may carry them whether or not its step does;
 - a call that fails does not use up its step.
 
 A plan approved before steps existed has none, so it allows nothing until it is redrafted.
+
+## Tools that think before they call
+
+Some tools exist because of how an agent works rather than because z/OSMF has an endpoint for them. They are built from the same reads as everything else, plus logic that runs on this machine:
+
+- `job.diagnose` reads the job with its step data, and, only when it failed, its spool. `diagnosis.py` picks the failed step, finds the completion code (from the job, the step, or `IEF450I` / `IEA995I` in the log), explains it from a built-in table and pulls out the lines that say why (`ICH408I`, `CSV003I`, `IEC030I`, `IGY...-S`, `CEE....S` and so on). A code the table does not hold is reported as unknown, never guessed at.
+- `job.run` is `job.submit`, a wait, and `job.diagnose`, as one gated call. If the wait runs out it returns `finished: false` with the job id; it never submits twice.
+- `abend.explain` is the table on its own. The executor answers it without building the z/OSMF client, so it works with no connection. So does `jcl.analyze` when the JCL is passed inline.
+- `jcl.analyze` (`jcl.py`) joins continuations, skips in-stream data, and returns the job card, steps, DDs and what each DD does to its dataset (`reads`, `creates`, `extends`, `updates`, `deletes`, from `DISP`). It does not expand procedures, `INCLUDE` members or symbols, and says so when the JCL uses them. It reports only problems it is sure of.
+- `member.preview` (`preflight.py`) reads the dataset's attributes and the current text, applies the diff if one was given, and returns a unified diff and a list of problems. It writes nothing.
+
+Reads are narrowed by `_excerpt` in `zowe_sdk.py`: `searchText` (with `contextLines`), `startLine`/`endLine`, `maxLines`. Job output has a default cap (`MAINFRAME_WORKFLOW_MAX_OUTPUT_LINES`); member and dataset reads do not, because an agent that edits a member needs all of it.
+
+A failed call gets a `hint` when its message makes the remedy clear (`hint_for` in `toolbox/executor.py`). The server also registers three MCP prompts in `server.py`.
 
 ## Other guards
 

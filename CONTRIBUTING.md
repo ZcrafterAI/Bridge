@@ -4,11 +4,11 @@
 
 1. Read the [README](README.md) for the product story, diagrams, and install steps.
 2. Read [docs/architecture.md](docs/architecture.md) for the folder map and request lifecycle.
-3. The server entrypoint is `python -m mainframe_workflow_mcp.server`.
+3. The command is `zcrafter-bridge` (`python -m mainframe_workflow_mcp.cli` from source). `zcrafter-bridge --demo` runs it against a built-in practice system, so you can try a change with no mainframe.
 
 ## Dev setup
 
-Same as the README install: Python 3.11+ and Node.js. The tests need no Zowe profile and no mainframe.
+Python 3.11 or newer. The tests need no Zowe profile and no mainframe.
 
 ```bash
 python -m venv .venv
@@ -16,7 +16,6 @@ python -m venv .venv
 # macOS/Linux:
 source .venv/bin/activate
 pip install -e ".[dev]"
-cp .env.example .env
 ```
 
 ## Releasing
@@ -33,7 +32,7 @@ PyPI trusts this repository's `release.yml` through a trusted publisher (owner `
 pytest -v
 ```
 
-Unit tests do not need a live mainframe. The optional live smoke script is `scripts/live_zowe_sdk_tools.py` (needs real z/OSMF credentials).
+The tests do not need a live mainframe: the z/OSMF client is driven against fakes and against the demo system in `mainframe_workflow_mcp/demo.py`. A new tool needs an entry in `toolbox/contract.py`, a method on the client, and, if `--demo` should answer it, support in `demo.py`.
 
 ## Local-only paths (not in git)
 

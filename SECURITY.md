@@ -2,7 +2,7 @@
 
 ## Credentials
 
-This project never stores mainframe passwords in the repo. Host, user, and password come from your existing Zowe profile in the OS credential vault (via `credential-resolver`). Do not paste vault secrets, `.env` values, or `zowe.config.json` into issues or pull requests.
+This project never stores mainframe passwords in the repo. Host, user, and password come from `ZOWE_OPT_*` environment variables or from your existing Zowe profile, with the password read from the OS credential vault. Do not paste vault secrets, `.env` values, or `zowe.config.json` into issues or pull requests.
 
 ## Reporting a vulnerability
 

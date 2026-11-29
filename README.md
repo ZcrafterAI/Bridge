@@ -12,7 +12,8 @@ Give AI Agents real access to your mainframe and keep it from changing anything 
 
 Zcrafter Bridge is an open-source [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for IBM z/OS. It lets AI agents such as Claude Code, Codex, Cursor, GitHub Copilot in VS Code and Gemini CLI work on a mainframe: datasets and PDS members, COBOL and JCL, batch jobs and spool, z/OS UNIX files, TSO commands and the operator console.
 
-- **48 tools** over z/OSMF and the Zowe SDK. Nothing is installed on the mainframe.
+- **53 tools** over z/OSMF and the Zowe SDK. Nothing is installed on the mainframe.
+- **Built for how an agent works.** One call says why a job failed. One call runs a job and reports the result. An edit is checked before you are asked to approve it.
 - **A person approves every change.** The agent cannot approve its own work, and an approval covers only the steps it lists.
 - **One line to install**, on macOS, Linux and Windows.
 
@@ -20,7 +21,7 @@ Zcrafter Bridge is an open-source [Model Context Protocol](https://modelcontextp
 
 ## What's an MCP server?
 
-MCP is how AI Agents talks to outside systems. An MCP server hands AI a set of tools it can call. Bridge is an MCP server whose tools are your mainframe - datasets, members, z/OS UNIX files, jobs, spool, TSO and the operator console, with an approval gate in front of anything that changes the system.
+MCP is how AI agents talk to outside systems. An MCP server hands AI a set of tools it can call. Bridge is an MCP server whose tools are your mainframe - datasets, members, z/OS UNIX files, jobs, spool, TSO and the operator console, with an approval gate in front of anything that changes the system.
 
 Install it once, point your AI client at it, then just talk.
 
@@ -113,21 +114,38 @@ Editing the spec after approval un-approves the plan too. Every change is logged
 
 ## Tools
 
-48 tools. The ones in *italics* change the system, so they need an approved plan step.
+53 tools. The ones in *italics* change the system, so they need an approved plan step.
 
 | | |
 |---|---|
 | **Datasets** | list, info, read, *write, create, create like, delete, rename, copy, recall, migrate* |
-| **Members** | list, read, search, *write, patch, delete, rename* |
+| **Members** | list, read, search, preview, *write, patch, delete, rename* |
 | **z/OS UNIX files** | list, read, *write, create, delete, rename, chmod* |
-| **Jobs** | list, status, steps, failed jobs, wait, JCL, spool, output, *submit, cancel, purge, hold, release, change class* |
+| **Jobs** | list, status, steps, failed jobs, diagnose, wait, JCL, spool, output, *submit, run, cancel, purge, hold, release, change class* |
+| **JCL and codes** | `jcl.analyze` reads JCL without submitting it, `abend.explain` explains a completion code |
 | **TSO** | `tso.query` for read-only commands (LISTCAT, LISTDS, LISTUSER...), *`tso.command` for anything else* |
 | **Operator console** | *`console.command`* |
 | **System** | list systems, verify connection, list profiles, search the tool catalog |
 
-`job.steps` shows which step of a job failed, and `job.failed` lists the jobs that ended badly, so an agent can start from the failure instead of reading every log.
+### Built for how an agent works
 
-Large reads (`member.read`, `dataset.read`, `job.output`, `job.spool.read`) accept `searchText`, `maxLines` and `regex` — so Claude finds one line in a 40,000-line job log instead of pulling the whole thing into context.
+A person at a terminal can look around. An agent pays for every line it reads and every call it makes, so Bridge answers the question it actually has.
+
+| The agent wants to | It calls | It gets |
+|---|---|---|
+| Know why a job failed | `job.diagnose` | The failed step and program, the completion code and what it means, the lines of the log that say why, and what to check next |
+| Run a job and see the result | *`job.run`* | Submit, wait and result as one approved step, with the same diagnosis when the job fails |
+| Know what a code means | `abend.explain` | `S0C7`, `SB37`, `S806`, `U4038`, `CC 0012`, `JCL ERROR`: the meaning, the usual cause, what to check. Needs no connection |
+| Know what a job touches | `jcl.analyze` | Each step and its program, every dataset it reads, creates, updates or deletes, and syntax problems by line, without submitting anything |
+| Check an edit before asking you | `member.preview` | The diff against what is there now, whether a patch applies, and what would go wrong: lines longer than the record length, tabs, curly quotes and other characters the mainframe cannot store, COBOL or JCL past its last column |
+
+`job.failed` lists the jobs that ended badly, so an agent can start from the failure instead of reading every log.
+
+**Reads stay small.** `member.read`, `dataset.read`, `uss.read`, `job.output` and `job.spool.read` accept `searchText` (with `regex` and `contextLines`), `startLine`/`endLine` and `maxLines`, so an agent finds one line in a 40,000-line job log and reads the twenty around it instead of pulling the whole thing into context. `job.output` can also return one DD or one step. Job output longer than 2,000 lines is cut, and the result says so and how to get the rest.
+
+**Errors say what to do.** When z/OSMF refuses something, the error carries a hint: the dataset is migrated, the member is open somewhere else, the diff no longer applies, the sign-in was refused.
+
+**Prompts.** Clients that show MCP prompts get three: `diagnose-failed-job`, `change-with-approval` and `explore-application`.
 
 ---
 
@@ -147,6 +165,8 @@ Copy `.env.example` to `.env` to change defaults.
 | `MAINFRAME_WORKFLOW_READ_ONLY` | `false` | `true` offers no tool that changes anything |
 | `MAINFRAME_WORKFLOW_PROTECTED_DATASETS` | — | Patterns the dataset and member tools may never write to, e.g. `SYS1.**,*.PROD.**` |
 | `MAINFRAME_WORKFLOW_TSO_ACCOUNT` | `ACCT` | TSO account number, used on z/OSMF without the one-request TSO interface |
+| `MAINFRAME_WORKFLOW_MAX_OUTPUT_LINES` | `2000` | Job output longer than this is cut unless the call sets `maxLines`. `0` for no cap |
+| `MAINFRAME_WORKFLOW_HTTP_TIMEOUT_SECONDS` | `30` | How long one z/OSMF call may take |
 
 `MAINFRAME_WORKFLOW_APPROVAL=unsafe-agent` turns the person off: the agent's own call counts as approval. It exists for automated runs against throwaway systems. Do not use it on a mainframe you care about.
 
@@ -177,7 +197,7 @@ Copy `.env.example` to `.env` to change defaults.
 git clone https://github.com/ZcrafterAI/Bridge.git && cd Bridge
 python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                                               # 185 tests, no mainframe needed
+pytest                                               # 236 tests, no mainframe needed
 python -m mainframe_workflow_mcp.cli                 # run from source
 ```
 
@@ -197,7 +217,7 @@ Architecture notes: [docs/architecture.md](https://github.com/ZcrafterAI/Bridge/
 
 **Can the AI change my mainframe without asking?** No. Reading needs no approval. Any change needs a plan you approve, on a channel the agent cannot reach, and only the changes that plan lists can run.
 
-**Does it work with COBOL and JCL?** Yes. It reads and edits members, applies diffs, submits JCL, waits for the job, reads the output, and can show which step failed and with what code.
+**Does it work with COBOL and JCL?** Yes. It reads and edits members, applies diffs, checks an edit against the dataset's record length and column rules before writing it, reads JCL into its steps and datasets, runs a job to its end, and says which step failed, with what code and why.
 
 **How is it different from Zowe CLI?** Zowe CLI is a command line for people. Bridge gives an AI agent the same z/OSMF operations as tools, built on the Zowe SDK, and puts an approval gate and an audit log in front of anything that changes the system.
 

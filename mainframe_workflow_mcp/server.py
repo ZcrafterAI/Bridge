@@ -22,9 +22,67 @@ mcp = FastMCP(
         "start_request, draft_spec, approve_spec, draft_plan with the list of steps, "
         "approve_plan. approve_spec and approve_plan ask the person directly; you cannot "
         "approve for them. After approval, a change runs only if it matches a step of the "
-        "approved plan."
+        "approved plan.\n"
+        "Shortcuts worth knowing: job.diagnose says why a job failed in one call; job.run "
+        "submits a job and waits for its result; jcl.analyze shows what JCL touches and checks "
+        "it without submitting; member.preview dry-runs an edit before you ask for approval; "
+        "abend.explain explains a completion code. Large reads take searchText, contextLines, "
+        "startLine/endLine and maxLines: search first, then read the lines you need."
     ),
 )
+
+
+@mcp.prompt(name="diagnose-failed-job", title="Find out why a job failed")
+def diagnose_failed_job(job: str = "") -> str:
+    """Find the failed job, the step and the cause, and propose a fix. Changes nothing."""
+    target = (
+        f"The job to look at: {job}." if job.strip()
+        else "No job was named: call job.failed to list the jobs that ended badly and pick the most recent."
+    )
+    return (
+        f"{target}\n"
+        "1. Call job.diagnose for it. It gives the failed step, the completion code, what the "
+        "code means and the lines of the output that say why.\n"
+        "2. Read what the evidence points at: the program source (member.read with searchText), "
+        "the JCL (job.jcl, jcl.analyze), the input dataset. Search, do not read whole files.\n"
+        "3. Tell me the cause in plain words, what you would change, and what you could not "
+        "confirm. Do not change anything: reads need no approval, changes do, and I have not "
+        "asked for one yet."
+    )
+
+
+@mcp.prompt(name="change-with-approval", title="Make a change, with my approval")
+def change_with_approval(change: str) -> str:
+    """Take one change through the request, spec and plan gate."""
+    return (
+        f"I want this changed on the mainframe: {change}\n"
+        "1. start_request with my words as given. Ask me only what you need to know.\n"
+        "2. Read what is there now. For an edit, build it and run member.preview: fix every "
+        "problem it reports before going on. For JCL, run jcl.analyze.\n"
+        "3. draft_spec (what changes, why, what done looks like), then approve_spec.\n"
+        "4. draft_plan with one step per change, with the exact content, diff or JCL in the "
+        "step so that is what I approve. Use job.run for a job whose result you need. Then "
+        "approve_plan. I approve on my side; you cannot.\n"
+        "5. Run the steps, check the result (job.run reports it; read back what you wrote), "
+        "then complete_request and tell me what changed."
+    )
+
+
+@mcp.prompt(name="explore-application", title="Map an application's datasets and jobs")
+def explore_application(prefix: str) -> str:
+    """Survey the datasets under a prefix and how they fit together. Changes nothing."""
+    return (
+        f"Map what lives under {prefix} on the mainframe, reading only.\n"
+        "1. dataset.list for the prefix; dataset.info where the type is not obvious from the name.\n"
+        "2. member.list for the source, copybook and JCL libraries.\n"
+        "3. jcl.analyze on the JCL members: which programs each job runs and which datasets it "
+        "reads, creates or updates.\n"
+        "4. member.search for the links between programs: CALL, COPY, and the dataset names.\n"
+        "Give me a short map: the jobs, the programs each runs, the data each touches, and "
+        "anything that looks broken or unused. Say what you did not look at."
+    )
+
+
 _store = RequestStore(config.DB_PATH)
 _request_manager = RequestManager(_store, protected=config.PROTECTED_DATASETS)
 _broker = ApprovalBroker(
@@ -151,6 +209,7 @@ def _build_client() -> ZoweSdkMainframeClient:
         timeout_seconds=config.HTTP_TIMEOUT_SECONDS,
         base_path=config.APIML_BASE_PATH or creds.base_path or "",
         tso_account=config.TSO_ACCOUNT,
+        max_output_lines=config.MAX_OUTPUT_LINES,
     )
 
 
